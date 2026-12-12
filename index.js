@@ -495,6 +495,91 @@ app.patch('/api/admin/users/:id/block', authenticate, requireRole('admin'), asyn
   }
 })
 
+app.get('/api/admin/services', authenticate, requireRole('admin'), async (req, res, next) => {
+  try {
+    const query = {}
+    const search = stringParam(req.query.search)
+    const status = stringParam(req.query.status)
+    if (req.query.status !== undefined && !['pending', 'approved', 'rejected'].includes(status)) {
+      return res.status(400).json({ error: 'Choose a supported service status.' })
+    }
+    if (search) {
+      query.$or = [
+        { serviceName: { $regex: escapeRegex(search), $options: 'i' } },
+        { description: { $regex: escapeRegex(search), $options: 'i' } },
+        { location: { $regex: escapeRegex(search), $options: 'i' } },
+      ]
+    }
+    if (['pending', 'approved', 'rejected'].includes(status)) query.status = status
+    const services = await db.collection('services').find(query).sort({ createdAt: -1 }).limit(200).toArray()
+    return res.json({ services: await addVendorDetails(services) })
+  } catch (error) {
+    return next(error)
+  }
+})
+
+app.patch('/api/admin/services/:id', authenticate, requireRole('admin'), async (req, res, next) => {
+  try {
+    const service = await db.collection('services').findOne({ _id: req.params.id })
+    if (!service) return res.status(404).json({ error: 'Service not found.' })
+
+    const updates = {}
+    if (req.body.status !== undefined) {
+      if (!['approved', 'rejected', 'pending'].includes(req.body.status)) {
+        return res.status(400).json({ error: 'Choose a valid service review status.' })
+      }
+      if (req.body.status === 'approved' && service.status !== 'approved' && service.isActive) {
+        const activeCount = await db.collection('services').countDocuments({
+          vendorId: service.vendorId,
+          status: 'approved',
+          isActive: true,
+        })
+        const vendor = await db.collection('user').findOne({ _id: mongoIdFilter(service.vendorId) })
+        if (activeCount >= 3 && vendor?.subscriptionPlan !== 'premium') {
+          return res.status(409).json({ error: 'This vendor must upgrade before activating more services.' })
+        }
+      }
+      updates.status = req.body.status
+    }
+    if (req.body.isActive !== undefined) {
+      if (typeof req.body.isActive !== 'boolean') {
+        return res.status(400).json({ error: 'Availability must be true or false.' })
+      }
+      if (req.body.isActive && service.status === 'approved') {
+        const activeCount = await db.collection('services').countDocuments({
+          vendorId: service.vendorId,
+          status: 'approved',
+          isActive: true,
+          _id: { $ne: service._id },
+        })
+        const vendor = await db.collection('user').findOne({ _id: mongoIdFilter(service.vendorId) })
+        if (activeCount >= 3 && vendor?.subscriptionPlan !== 'premium') {
+          return res.status(409).json({ error: 'This vendor must upgrade before activating more services.' })
+        }
+      }
+      updates.isActive = req.body.isActive
+    }
+    if (!Object.keys(updates).length) {
+      return res.status(400).json({ error: 'Choose a review status or availability value.' })
+    }
+    updates.updatedAt = new Date()
+    await db.collection('services').updateOne({ _id: service._id }, { $set: updates })
+    return res.json({ service: { ...service, ...updates } })
+  } catch (error) {
+    return next(error)
+  }
+})
+
+app.delete('/api/admin/services/:id', authenticate, requireRole('admin'), async (req, res, next) => {
+  try {
+    const result = await db.collection('services').deleteOne({ _id: req.params.id })
+    if (!result.deletedCount) return res.status(404).json({ error: 'Service not found.' })
+    return res.status(204).end()
+  } catch (error) {
+    return next(error)
+  }
+})
+
 app.use((error, _req, res, _next) => {
   if (error instanceof multer.MulterError) {
     return res.status(error.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({
