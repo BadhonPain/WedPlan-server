@@ -50,6 +50,107 @@ app.get('/', (_req, res) => {
   res.send('Welcome to WedPlan!')
 })
 
+app.get('/api/services', async (req, res, next) => {
+  try {
+    const query = { status: 'approved', isActive: true }
+    const search = stringParam(req.query.search)
+    const category = stringParam(req.query.category)
+    const location = stringParam(req.query.location)
+    const minPrice = numberParam(req.query.minPrice)
+    const maxPrice = numberParam(req.query.maxPrice)
+    const sort = stringParam(req.query.sort) || 'featured'
+
+    if (req.query.minPrice !== undefined && minPrice === undefined) {
+      return res.status(400).json({ error: 'Minimum price must be a non-negative number.' })
+    }
+    if (req.query.maxPrice !== undefined && maxPrice === undefined) {
+      return res.status(400).json({ error: 'Maximum price must be a non-negative number.' })
+    }
+    if (minPrice !== undefined && maxPrice !== undefined && minPrice > maxPrice) {
+      return res.status(400).json({ error: 'Minimum price cannot be greater than maximum price.' })
+    }
+    if (!['featured', 'newest', 'price-asc', 'price-desc'].includes(sort)) {
+      return res.status(400).json({ error: 'Choose a supported service sort order.' })
+    }
+    if (search) query.serviceName = { $regex: escapeRegex(search), $options: 'i' }
+    if (category) query.category = category
+    if (location) query.location = { $regex: escapeRegex(location), $options: 'i' }
+    if (minPrice !== undefined || maxPrice !== undefined) {
+      query.price = {}
+      if (minPrice !== undefined) query.price.$gte = minPrice
+      if (maxPrice !== undefined) query.price.$lte = maxPrice
+    }
+
+    const sortField = sort === 'price-asc' || sort === 'price-desc' ? 'price' : 'createdAt'
+    const direction = sort === 'price-asc' ? 1 : -1
+    const sortOrder =
+      sort === 'featured'
+        ? { premiumVendor: -1, createdAt: -1 }
+        : { [sortField]: direction }
+    const services = await db
+      .collection('services')
+      .aggregate([
+        { $match: query },
+        {
+          $lookup: {
+            from: 'user',
+            let: { vendorId: '$vendorId' },
+            pipeline: [
+              {
+                $match: {
+                  $expr: {
+                    $or: [
+                      { $eq: ['$_id', '$$vendorId'] },
+                      {
+                        $eq: [
+                          '$_id',
+                          { $convert: { input: '$$vendorId', to: 'objectId', onError: null, onNull: null } },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              },
+              { $project: { subscriptionPlan: 1 } },
+            ],
+            as: 'vendorPlan',
+          },
+        },
+        {
+          $set: {
+            premiumVendor: {
+              $eq: [{ $arrayElemAt: ['$vendorPlan.subscriptionPlan', 0] }, 'premium'],
+            },
+          },
+        },
+        { $sort: sortOrder },
+        { $limit: 60 },
+        { $unset: ['vendorPlan', 'premiumVendor'] },
+      ])
+      .toArray()
+
+    return res.json({ services: await addVendorDetails(services) })
+  } catch (error) {
+    return next(error)
+  }
+})
+
+app.get('/api/services/:id', authenticate, async (req, res, next) => {
+  try {
+    const service = await db.collection('services').findOne({
+      _id: req.params.id,
+      status: 'approved',
+      isActive: true,
+    })
+    if (!service) return res.status(404).json({ error: 'Service not found.' })
+
+    const [result] = await addVendorDetails([service])
+    return res.json({ service: result })
+  } catch (error) {
+    return next(error)
+  }
+})
+
 app.use((error, _req, res, _next) => {
   if (error instanceof multer.MulterError) {
     return res.status(error.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({
