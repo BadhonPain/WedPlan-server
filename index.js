@@ -316,6 +316,105 @@ app.delete('/api/services/:id', authenticate, requireRole('vendor'), async (req,
   }
 })
 
+app.get('/api/bookings', authenticate, async (req, res, next) => {
+  try {
+    const query =
+      req.user.role === 'vendor'
+        ? { vendorId: req.user._id }
+        : req.user.role === 'customer'
+          ? { customerId: req.user._id }
+          : null
+    if (!query) return res.status(403).json({ error: 'Admins do not have customer bookings.' })
+
+    const bookings = await db.collection('bookings').find(query).sort({ createdAt: -1 }).toArray()
+    return res.json({ bookings: await addBookingDetails(bookings) })
+  } catch (error) {
+    return next(error)
+  }
+})
+
+app.post('/api/bookings', authenticate, requireRole('customer'), async (req, res, next) => {
+  try {
+    const { serviceId, eventDate, eventLocation, message = '' } = req.body
+    if (
+      typeof serviceId !== 'string' ||
+      typeof eventDate !== 'string' ||
+      typeof eventLocation !== 'string' ||
+      !eventLocation.trim() ||
+      typeof message !== 'string'
+    ) {
+      return res.status(400).json({ error: 'Service, event date, and event location are required.' })
+    }
+    const date = new Date(eventDate)
+    if (!Number.isFinite(date.getTime()) || date < new Date(new Date().toDateString())) {
+      return res.status(400).json({ error: 'Choose a valid future event date.' })
+    }
+
+    const service = await db.collection('services').findOne({
+      _id: serviceId,
+      status: 'approved',
+      isActive: true,
+    })
+    if (!service) return res.status(404).json({ error: 'This service is not available for booking.' })
+    if (service.vendorId === req.user._id) {
+      return res.status(403).json({ error: 'You cannot book your own service.' })
+    }
+
+    const duplicate = await db.collection('bookings').findOne({
+      serviceId,
+      customerId: req.user._id,
+      eventDate: date,
+      status: { $in: ['pending', 'accepted'] },
+    })
+    if (duplicate) {
+      return res.status(409).json({ error: 'You already have an active request for this service and date.' })
+    }
+
+    const booking = {
+      _id: crypto.randomUUID(),
+      serviceId,
+      vendorId: service.vendorId,
+      customerId: req.user._id,
+      eventDate: date,
+      eventLocation: eventLocation.trim(),
+      message: String(message).trim().slice(0, 2000),
+      status: 'pending',
+      createdAt: new Date(),
+    }
+    await db.collection('bookings').insertOne(booking)
+    return res.status(201).json({ booking })
+  } catch (error) {
+    return next(error)
+  }
+})
+
+app.patch('/api/bookings/:id', authenticate, async (req, res, next) => {
+  try {
+    const booking = await db.collection('bookings').findOne({ _id: req.params.id })
+    if (!booking) return res.status(404).json({ error: 'Booking not found.' })
+    if (booking.status !== 'pending') {
+      return res.status(409).json({ error: 'Only pending booking requests can be changed.' })
+    }
+
+    const isVendorAction = req.user.role === 'vendor' && booking.vendorId === req.user._id
+    const isCustomerCancel =
+      req.user.role === 'customer' &&
+      booking.customerId === req.user._id &&
+      req.body.status === 'cancelled'
+    if (!isVendorAction && !isCustomerCancel) {
+      return res.status(403).json({ error: 'You cannot update this booking.' })
+    }
+    if (isVendorAction && !['accepted', 'rejected'].includes(req.body.status)) {
+      return res.status(400).json({ error: 'Choose accepted or rejected.' })
+    }
+    const status = isCustomerCancel ? 'cancelled' : req.body.status
+    await db.collection('bookings').updateOne({ _id: booking._id }, { $set: { status } })
+    return res.json({ booking: { ...booking, status } })
+  } catch (error) {
+    return next(error)
+  }
+})
+
 app.use((error, _req, res, _next) => {
   if (error instanceof multer.MulterError) {
     return res.status(error.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({
