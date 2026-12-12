@@ -449,6 +449,52 @@ app.patch('/api/profile', authenticate, async (req, res, next) => {
   }
 })
 
+app.get('/api/admin/users', authenticate, requireRole('admin'), async (req, res, next) => {
+  try {
+    const search = stringParam(req.query.search)
+    const role = stringParam(req.query.role)
+    if (req.query.role !== undefined && !['vendor', 'customer', 'admin'].includes(role)) {
+      return res.status(400).json({ error: 'Choose a supported user role.' })
+    }
+    const query = {}
+    if (role && ['vendor', 'customer', 'admin'].includes(role)) query.role = role
+    if (search) {
+      query.$or = [
+        { name: { $regex: escapeRegex(search), $options: 'i' } },
+        { email: { $regex: escapeRegex(search), $options: 'i' } },
+      ]
+    }
+    const users = await db
+      .collection('user')
+      .find(query, { projection: { name: 1, email: 1, image: 1, role: 1, isBlocked: 1, createdAt: 1 } })
+      .sort({ createdAt: -1 })
+      .limit(100)
+      .toArray()
+    return res.json({ users })
+  } catch (error) {
+    return next(error)
+  }
+})
+
+app.patch('/api/admin/users/:id/block', authenticate, requireRole('admin'), async (req, res, next) => {
+  try {
+    if (typeof req.body.isBlocked !== 'boolean') {
+      return res.status(400).json({ error: 'isBlocked must be true or false.' })
+    }
+    if (req.params.id === req.user._id) {
+      return res.status(400).json({ error: 'You cannot block your own admin account.' })
+    }
+    const result = await db.collection('user').updateOne(
+      { _id: mongoIdFilter(req.params.id) },
+      { $set: { isBlocked: req.body.isBlocked } },
+    )
+    if (!result.matchedCount) return res.status(404).json({ error: 'User not found.' })
+    return res.json({ isBlocked: req.body.isBlocked })
+  } catch (error) {
+    return next(error)
+  }
+})
+
 app.use((error, _req, res, _next) => {
   if (error instanceof multer.MulterError) {
     return res.status(error.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({
