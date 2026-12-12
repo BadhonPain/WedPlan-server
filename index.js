@@ -40,6 +40,58 @@ app.use(
   }),
 )
 
+app.post(
+  '/api/stripe/webhook',
+  express.raw({ type: 'application/json' }),
+  async (req, res) => {
+    const stripe = getStripe()
+    const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET
+    if (!stripe || !webhookSecret) {
+      return res.status(503).json({ error: 'Stripe webhooks are not configured.' })
+    }
+
+    let event
+    try {
+      event = stripe.webhooks.constructEvent(
+        req.body,
+        req.headers['stripe-signature'],
+        webhookSecret,
+      )
+    } catch (error) {
+      console.error('Invalid Stripe webhook signature:', error.message)
+      return res.status(400).json({ error: 'Invalid webhook signature.' })
+    }
+
+    try {
+      if (event.type === 'checkout.session.completed') {
+        const session = event.data.object
+        if (session.mode === 'subscription' && session.payment_status === 'paid') {
+          await activateSubscription(session)
+        }
+      } else if (event.type === 'customer.subscription.deleted') {
+        const subscription = event.data.object
+        const vendorId = subscription.metadata?.vendorId
+        if (vendorId) {
+          await db.collection('user').updateOne(
+            { _id: mongoIdFilter(vendorId), subscriptionPlan: 'premium' },
+            {
+              $set: {
+                subscriptionPlan: 'free',
+                subscriptionExpiresAt: new Date(subscription.current_period_end * 1000),
+              },
+            },
+          )
+        }
+      }
+
+      return res.json({ received: true })
+    } catch (error) {
+      console.error('Failed to process Stripe webhook:', error)
+      return res.status(500).json({ error: 'Webhook processing failed.' })
+    }
+  },
+)
+
 app.use(express.json({ limit: '1mb' }))
 
 app.get('/health', (_req, res) => {
@@ -625,6 +677,34 @@ app.post(
   },
 )
 
+app.post('/api/subscriptions/checkout', authenticate, requireRole('vendor'), async (req, res) => {
+  const stripe = getStripe()
+  const priceId = process.env.STRIPE_PREMIUM_PRICE_ID
+  if (!stripe || !priceId) {
+    return res.status(503).json({ error: 'Premium checkout is not configured on the server.' })
+  }
+  if (!process.env.CLIENT_URL) {
+    return res.status(503).json({ error: 'Set CLIENT_URL before enabling Stripe Checkout.' })
+  }
+
+  try {
+    const session = await stripe.checkout.sessions.create({
+      mode: 'subscription',
+      line_items: [{ price: priceId, quantity: 1 }],
+      success_url: new URL('/payment/success', process.env.CLIENT_URL).toString(),
+      cancel_url: new URL('/payment/cancel', process.env.CLIENT_URL).toString(),
+      client_reference_id: req.user._id,
+      customer_email: req.user.email,
+      metadata: { vendorId: req.user._id },
+      subscription_data: { metadata: { vendorId: req.user._id } },
+    })
+    return res.json({ url: session.url })
+  } catch (error) {
+    console.error('Could not create Stripe Checkout session:', error)
+    return res.status(502).json({ error: 'Could not start Premium checkout.' })
+  }
+})
+
 app.use((error, _req, res, _next) => {
   if (error instanceof multer.MulterError) {
     return res.status(error.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({
@@ -761,6 +841,48 @@ async function addTransactionDetails(transactions) {
     ...transaction,
     vendor: vendorById.get(transaction.vendorId) || null,
   }))
+}
+
+async function activateSubscription(session) {
+  const vendorId = session.metadata?.vendorId || session.client_reference_id
+  if (!vendorId) throw new Error('Checkout session has no vendor ID.')
+  const subscriptionId = typeof session.subscription === 'string' ? session.subscription : null
+  const stripe = getStripe()
+  const subscription = subscriptionId ? await stripe.subscriptions.retrieve(subscriptionId) : null
+  const expiresAt = subscription?.current_period_end
+    ? new Date(subscription.current_period_end * 1000)
+    : null
+
+  const transaction = {
+    _id: crypto.randomUUID(),
+    vendorId,
+    plan: 'premium',
+    amount: session.amount_total ?? 0,
+    currency: session.currency || 'usd',
+    stripeSessionId: session.id,
+    stripeSubscriptionId: subscriptionId,
+    status: 'paid',
+    createdAt: new Date(),
+  }
+  await db.collection('transactions').updateOne(
+    { stripeSessionId: session.id },
+    { $setOnInsert: transaction },
+    { upsert: true },
+  )
+  await db.collection('user').updateOne(
+    { _id: mongoIdFilter(vendorId), role: 'vendor' },
+    {
+      $set: {
+        subscriptionPlan: 'premium',
+        subscriptionExpiresAt: expiresAt,
+        stripeSubscriptionId: subscriptionId,
+      },
+    },
+  )
+}
+
+function getStripe() {
+  return process.env.STRIPE_SECRET_KEY ? new Stripe(process.env.STRIPE_SECRET_KEY) : null
 }
 
 function validateService(service) {
