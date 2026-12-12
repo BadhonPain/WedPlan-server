@@ -151,6 +151,70 @@ app.get('/api/services/:id', authenticate, async (req, res, next) => {
   }
 })
 
+app.get('/api/dashboard/summary', authenticate, async (req, res, next) => {
+  try {
+    const { user } = req
+    if (user.role === 'vendor') {
+      const [totalServices, activeServices, pendingBookings, acceptedBookings] =
+        await Promise.all([
+          db.collection('services').countDocuments({ vendorId: user._id }),
+          db.collection('services').countDocuments({
+            vendorId: user._id,
+            status: 'approved',
+            isActive: true,
+          }),
+          db.collection('bookings').countDocuments({ vendorId: user._id, status: 'pending' }),
+          db.collection('bookings').countDocuments({ vendorId: user._id, status: 'accepted' }),
+        ])
+      await Promise.all([
+        db.collection('user').updateMany({ role: { $exists: false } }, { $set: { role: 'customer' } }),
+        db.collection('user').updateMany({ isBlocked: { $exists: false } }, { $set: { isBlocked: false } }),
+        db.collection('user').updateMany({ subscriptionPlan: { $exists: false } }, { $set: { subscriptionPlan: 'free' } }),
+      ])
+      return res.json({
+        summary: {
+          totalServices,
+          activeServices,
+          pendingBookings,
+          acceptedBookings,
+          subscriptionPlan: user.subscriptionPlan || 'free',
+        },
+      })
+    }
+
+    if (user.role === 'customer') {
+      const [totalBookings, pendingBookings, acceptedBookings, rejectedBookings] =
+        await Promise.all(
+          ['all', 'pending', 'accepted', 'rejected'].map((status) =>
+            db
+              .collection('bookings')
+              .countDocuments(status === 'all' ? { customerId: user._id } : { customerId: user._id, status }),
+          ),
+        )
+      return res.json({ summary: { totalBookings, pendingBookings, acceptedBookings, rejectedBookings } })
+    }
+
+    if (user.role !== 'admin') {
+      return res.status(403).json({ error: 'You do not have permission to access this dashboard.' })
+    }
+
+    const [totalUsers, vendors, customers, totalServices, pendingServices, totalTransactions] =
+      await Promise.all([
+        db.collection('user').countDocuments({}),
+        db.collection('user').countDocuments({ role: 'vendor' }),
+        db.collection('user').countDocuments({ role: 'customer' }),
+        db.collection('services').countDocuments({}),
+        db.collection('services').countDocuments({ status: 'pending' }),
+        db.collection('transactions').countDocuments({}),
+      ])
+    return res.json({
+      summary: { totalUsers, vendors, customers, totalServices, pendingServices, totalTransactions },
+    })
+  } catch (error) {
+    return next(error)
+  }
+})
+
 app.use((error, _req, res, _next) => {
   if (error instanceof multer.MulterError) {
     return res.status(error.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({
