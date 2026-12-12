@@ -1,48 +1,276 @@
-import express from 'express'
+import crypto from 'node:crypto'
 import cors from 'cors'
 import 'dotenv/config'
-import { MongoClient } from 'mongodb';
+import express from 'express'
+import { MongoClient, ObjectId } from 'mongodb'
+import multer from 'multer'
+import Stripe from 'stripe'
+import { createRemoteJWKSet, jwtVerify } from 'jose'
 
 const app = express()
-const port = process.env.PORT || 5000
+const port = Number(process.env.PORT || 5000)
+const clientUrl = process.env.CLIENT_URL || 'http://localhost:3000'
+const authUrl = process.env.BETTER_AUTH_URL || clientUrl
+const authIssuer = new URL(authUrl).origin
+const authAudience = process.env.BETTER_AUTH_JWT_AUDIENCE || 'wedplan-api'
+const databaseName = process.env.MONGODB_DATABASE || 'wedplan-db'
+const mongoUri =
+  process.env.MONGODB_URI ||
+  (process.env.DB_USER && process.env.DB_PASSWORD
+    ? `mongodb+srv://${encodeURIComponent(process.env.DB_USER)}:${encodeURIComponent(process.env.DB_PASSWORD)}@cluster0.kctcobi.mongodb.net/`
+    : undefined)
 
-// middleware
-app.use(cors());
-app.use(express.json());
+if (!mongoUri) {
+  throw new Error('Configure MONGODB_URI or both DB_USER and DB_PASSWORD.')
+}
 
-app.get('/health', (req, res) => {
-    res.status(200).json({
-        status: 'ok'
-    })
+const mongoClient = new MongoClient(mongoUri)
+let db
+let jwks
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
 })
 
-const client = new MongoClient(`mongodb+srv://${process.env.DB_USER}:${process.env.DB_PASSWORD}@cluster0.kctcobi.mongodb.net/`);
+app.use(
+  cors({
+    origin: clientUrl,
+    methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Authorization', 'Content-Type', 'Stripe-Signature'],
+  }),
+)
 
-export async function connectToMongoDB() {
-    try {
-        await client.connect();
-        console.log("You successfully connected to MongoDB!");
-        return client;
-    } catch (err) {
-        console.dir(err);
+app.use(express.json({ limit: '1mb' }))
+
+app.get('/health', (_req, res) => {
+  res.status(200).json({ status: 'ok' })
+})
+
+app.get('/', (_req, res) => {
+  res.send('Welcome to WedPlan!')
+})
+
+app.use((error, _req, res, _next) => {
+  if (error instanceof multer.MulterError) {
+    return res.status(error.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({
+      error: error.code === 'LIMIT_FILE_SIZE' ? 'Image files must be 5 MB or smaller.' : error.message,
+    })
+  }
+  console.error('Unhandled API error:', error)
+  return res.status(500).json({ error: 'An unexpected server error occurred.' })
+})
+
+async function authenticate(req, res, next) {
+  if (!authUrl) {
+    return res.status(503).json({ error: 'Authentication is not configured on the server.' })
+  }
+  const authorization = req.headers.authorization
+  if (!authorization?.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'Authentication is required.' })
+  }
+
+  try {
+    if (!jwks) {
+      const jwksUrl = new URL('/api/auth/jwks', authUrl)
+      jwks = createRemoteJWKSet(jwksUrl)
     }
+    const { payload } = await jwtVerify(authorization.slice(7), jwks, {
+      issuer: authIssuer,
+      audience: authAudience,
+    })
+    if (typeof payload.sub !== 'string') {
+      return res.status(401).json({ error: 'Authentication token is invalid.' })
+    }
+
+    const user = await db.collection('user').findOne({ _id: mongoIdFilter(payload.sub) })
+    if (!user) {
+      return res.status(401).json({
+        error: 'The authenticated account was not found in the API database. Ensure both apps use the same MongoDB database.',
+      })
+    }
+    if (user.isBlocked) return res.status(403).json({ error: 'This account has been blocked.' })
+
+    req.user = { ...user, _id: payload.sub }
+    return next()
+  } catch (error) {
+    if (error.code === 'ERR_JWT_EXPIRED' || error.code === 'ERR_JWT_INVALID') {
+      return res.status(401).json({ error: 'Authentication token is invalid or expired.' })
+    }
+    if (error.code === 'ERR_JWT_CLAIM_VALIDATION_FAILED') {
+      return res.status(401).json({
+        error: 'Authentication issuer or audience mismatch. Match BETTER_AUTH_URL and BETTER_AUTH_JWT_AUDIENCE between client and server.',
+      })
+    }
+    if (error.code === 'ERR_JWKS_NO_MATCHING_KEY' || error.code === 'ERR_JWS_SIGNATURE_VERIFICATION_FAILED') {
+      return res.status(401).json({
+        error: 'Authentication signing key mismatch. Ensure BETTER_AUTH_URL points to the app that issued this token.',
+      })
+    }
+    if (error.code?.startsWith('ERR_JWT_') || error.code?.startsWith('ERR_JWS_')) {
+      return res.status(401).json({ error: 'Authentication token is invalid or expired.' })
+    }
+    console.error('Authentication key verification is unavailable:', error.code || error.name, error.message)
+    return res.status(503).json({ error: 'Could not reach the Better Auth signing keys. Check BETTER_AUTH_URL and try again.' })
+  }
+}
+
+function requireRole(...roles) {
+  return (req, res, next) => {
+    if (!roles.includes(req.user?.role)) {
+      return res.status(403).json({ error: 'You do not have permission to access this resource.' })
+    }
+    return next()
+  }
+}
+
+function mongoIdCandidates(ids) {
+  return ids.flatMap((id) => {
+    if (id instanceof ObjectId) return [id]
+    if (typeof id !== 'string') return []
+    return /^[a-f\d]{24}$/i.test(id) ? [new ObjectId(id), id] : [id]
+  })
+}
+
+function mongoIdFilter(id) {
+  return { $in: mongoIdCandidates([id]) }
+}
+
+async function addVendorDetails(services) {
+  const vendorIds = [...new Set(services.map((service) => service.vendorId))]
+  const vendors = await db
+    .collection('user')
+    .find({ _id: { $in: mongoIdCandidates(vendorIds) } }, { projection: { name: 1, image: 1, businessName: 1, role: 1, subscriptionPlan: 1 } })
+    .toArray()
+  const byId = new Map(vendors.map((vendor) => [vendor._id.toString(), vendor]))
+  return services.map((service) => {
+    const vendor = byId.get(service.vendorId)
+    return {
+      ...service,
+      vendor: vendor
+        ? {
+          id: vendor._id,
+          name: vendor.businessName || vendor.name,
+          image: vendor.image || null,
+          isPremium: vendor.subscriptionPlan === 'premium',
+        }
+        : null,
+    }
+  })
+}
+
+async function addBookingDetails(bookings) {
+  const serviceIds = [...new Set(bookings.map((booking) => booking.serviceId))]
+  const customerIds = [...new Set(bookings.map((booking) => booking.customerId))]
+  const [services, customers] = await Promise.all([
+    db.collection('services').find({ _id: { $in: serviceIds } }).toArray(),
+    db.collection('user').find({ _id: { $in: mongoIdCandidates(customerIds) } }, { projection: { name: 1, email: 1, image: 1 } }).toArray(),
+  ])
+  const servicesWithVendors = await addVendorDetails(services)
+  const serviceById = new Map(servicesWithVendors.map((service) => [service._id, service]))
+  const customerById = new Map(customers.map((customer) => [customer._id.toString(), customer]))
+  return bookings.map((booking) => ({
+    ...booking,
+    service: serviceById.get(booking.serviceId) || null,
+    customer: customerById.get(booking.customerId) || null,
+  }))
+}
+
+async function addTransactionDetails(transactions) {
+  const vendorIds = [...new Set(transactions.map((transaction) => transaction.vendorId))]
+  const vendors = await db.collection('user').find(
+    { _id: { $in: mongoIdCandidates(vendorIds) } },
+    { projection: { name: 1, email: 1, businessName: 1 } },
+  ).toArray()
+  const vendorById = new Map(vendors.map((vendor) => [vendor._id.toString(), vendor]))
+  return transactions.map((transaction) => ({
+    ...transaction,
+    vendor: vendorById.get(transaction.vendorId) || null,
+  }))
+}
+
+function validateService(service) {
+  const categories = [
+    'Photography & Videography',
+    'Wedding Venues',
+    'Decoration & Florist',
+    'Catering Services',
+    'Makeup & Styling',
+    'Wedding Fashion',
+  ]
+  if (typeof service.serviceName !== 'string' || !service.serviceName.trim()) {
+    return 'Service name is required.'
+  }
+  if (service.serviceName.length > 120) return 'Service name must be 120 characters or fewer.'
+  if (!categories.includes(service.category)) return 'Choose a valid service category.'
+  if (typeof service.description !== 'string' || !service.description.trim()) {
+    return 'Service description is required.'
+  }
+  if (service.description.length > 4000) return 'Service description must be 4,000 characters or fewer.'
+  if (
+    typeof service.price !== 'number' && typeof service.price !== 'string' ||
+    typeof service.price === 'string' && !service.price.trim() ||
+    !Number.isFinite(Number(service.price)) ||
+    Number(service.price) < 0
+  ) {
+    return 'Enter a valid service price.'
+  }
+  if (typeof service.location !== 'string' || !service.location.trim()) {
+    return 'Service location is required.'
+  }
+  if (service.location.length > 120) return 'Service location must be 120 characters or fewer.'
+  if (!Array.isArray(service.images) || !service.images.length) return 'Upload at least one service image.'
+  if (service.images.length > 8 || service.images.some((image) => !isHttpUrl(image))) {
+    return 'Upload up to 8 valid HTTP or HTTPS service images.'
+  }
+  return null
+}
+
+function normalizeImages(images) {
+  if (!Array.isArray(images)) return []
+  return images
+    .filter(isHttpUrl)
+    .slice(0, 8)
+}
+
+function isHttpUrl(value) {
+  if (typeof value !== 'string') return false
+  try {
+    const url = new URL(value)
+    return url.protocol === 'http:' || url.protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
+function stringParam(value) {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+function numberParam(value) {
+  if (typeof value !== 'string' || value.trim() === '') return undefined
+  const number = Number(value)
+  return Number.isFinite(number) && number >= 0 ? number : undefined
+}
+
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
 async function startServer() {
-    try {
-        await connectToMongoDB();
-
-        app.listen(port, () => {
-            console.log(`Server running on port ${port}`);
-        });
-    } catch (err) {
-        console.error('Failed to start application:', err);
-        process.exit(1);
-    }
+  await mongoClient.connect()
+  db = mongoClient.db(databaseName)
+  await Promise.all([
+    db.collection('services').createIndex({ status: 1, isActive: 1, category: 1, price: 1 }),
+    db.collection('bookings').createIndex({ serviceId: 1, customerId: 1, eventDate: 1, status: 1 }),
+    db.collection('transactions').createIndex({ stripeSessionId: 1 }, { unique: true, sparse: true }),
+  ])
+  app.listen(port, () => {
+    console.log(`WedPlan API running on port ${port}`)
+  })
 }
 
-startServer();
-
-app.get('/', (req, res) => {
-    res.send('Welcome to WedPlan !');
+startServer().catch(async (error) => {
+  console.error('Failed to start WedPlan API:', error)
+  await mongoClient.close()
+  process.exitCode = 1
 })
