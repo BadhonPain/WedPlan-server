@@ -215,6 +215,107 @@ app.get('/api/dashboard/summary', authenticate, async (req, res, next) => {
   }
 })
 
+app.get('/api/vendor/services', authenticate, requireRole('vendor'), async (req, res, next) => {
+  try {
+    const services = await db
+      .collection('services')
+      .find({ vendorId: req.user._id })
+      .sort({ createdAt: -1 })
+      .toArray()
+    return res.json({ services })
+  } catch (error) {
+    return next(error)
+  }
+})
+
+app.post('/api/services', authenticate, requireRole('vendor'), async (req, res, next) => {
+  try {
+    const { serviceName, category, description, price, location, images } = req.body
+    const validationError = validateService({ serviceName, category, description, price, location, images })
+    if (validationError) return res.status(400).json({ error: validationError })
+
+    const service = {
+      _id: crypto.randomUUID(),
+      vendorId: req.user._id,
+      serviceName: serviceName.trim(),
+      category,
+      description: description.trim(),
+      price: Number(price),
+      location: location.trim(),
+      images: normalizeImages(images),
+      status: 'pending',
+      isActive: true,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    }
+    await db.collection('services').insertOne(service)
+    return res.status(201).json({ service })
+  } catch (error) {
+    return next(error)
+  }
+})
+
+app.patch('/api/services/:id', authenticate, requireRole('vendor'), async (req, res, next) => {
+  try {
+    const service = await db.collection('services').findOne({
+      _id: req.params.id,
+      vendorId: req.user._id,
+    })
+    if (!service) return res.status(404).json({ error: 'Service not found.' })
+
+    const updates = {}
+    for (const key of ['serviceName', 'category', 'description', 'location']) {
+      if (typeof req.body[key] === 'string') updates[key] = req.body[key].trim()
+    }
+    if (req.body.price !== undefined) {
+      const price = Number(req.body.price)
+      if (!Number.isFinite(price) || price < 0) {
+        return res.status(400).json({ error: 'Enter a valid service price.' })
+      }
+      updates.price = price
+    }
+    if (req.body.images !== undefined) updates.images = normalizeImages(req.body.images)
+    if (req.body.isActive !== undefined) {
+      if (typeof req.body.isActive !== 'boolean') {
+        return res.status(400).json({ error: 'Availability must be true or false.' })
+      }
+      if (req.body.isActive && service.status === 'approved' && req.user.subscriptionPlan !== 'premium') {
+        const activeCount = await db.collection('services').countDocuments({
+          vendorId: req.user._id,
+          status: 'approved',
+          isActive: true,
+          _id: { $ne: service._id },
+        })
+        if (activeCount >= 3) {
+          return res.status(409).json({ error: 'Free vendors can have up to 3 active services. Upgrade to Premium to activate more.' })
+        }
+      }
+      updates.isActive = req.body.isActive
+    }
+    const validationError = validateService({ ...service, ...updates })
+    if (validationError) return res.status(400).json({ error: validationError })
+    updates.updatedAt = new Date()
+
+    await db.collection('services').updateOne({ _id: service._id }, { $set: updates })
+    return res.json({ service: { ...service, ...updates } })
+  } catch (error) {
+    return next(error)
+  }
+})
+
+app.delete('/api/services/:id', authenticate, requireRole('vendor'), async (req, res, next) => {
+  try {
+    const result = await db.collection('services').deleteOne({
+      _id: req.params.id,
+      vendorId: req.user._id,
+    })
+    if (!result.deletedCount) return res.status(404).json({ error: 'Service not found.' })
+    return res.status(204).end()
+  } catch (error) {
+    return next(error)
+  }
+})
+
 app.use((error, _req, res, _next) => {
   if (error instanceof multer.MulterError) {
     return res.status(error.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({
