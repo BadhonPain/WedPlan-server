@@ -580,6 +580,15 @@ app.delete('/api/admin/services/:id', authenticate, requireRole('admin'), async 
   }
 })
 
+app.get('/api/admin/transactions', authenticate, requireRole('admin'), async (_req, res, next) => {
+  try {
+    const transactions = await db.collection('transactions').find({}).sort({ createdAt: -1 }).limit(200).toArray()
+    return res.json({ transactions: await addTransactionDetails(transactions) })
+  } catch (error) {
+    return next(error)
+  }
+})
+
 app.use((error, _req, res, _next) => {
   if (error instanceof multer.MulterError) {
     return res.status(error.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({
