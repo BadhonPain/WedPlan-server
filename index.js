@@ -589,6 +589,42 @@ app.get('/api/admin/transactions', authenticate, requireRole('admin'), async (_r
   }
 })
 
+app.post(
+  '/api/uploads/images',
+  authenticate,
+  requireRole('vendor', 'customer'),
+  upload.single('image'),
+  async (req, res) => {
+    const imageKey = process.env.IMGBB_API_KEY
+    if (!imageKey) {
+      return res.status(503).json({ error: 'Image uploads are not configured on the server.' })
+    }
+    if (!req.file || !req.file.mimetype.startsWith('image/')) {
+      return res.status(400).json({ error: 'Choose an image file under 5 MB.' })
+    }
+
+    try {
+      const body = new URLSearchParams({
+        image: req.file.buffer.toString('base64'),
+        name: req.file.originalname.replace(/\.[^.]+$/, '').slice(0, 100),
+      })
+      const response = await fetch(`https://api.imgbb.com/1/upload?key=${encodeURIComponent(imageKey)}`, {
+        method: 'POST',
+        body,
+      })
+      const result = await response.json()
+      if (!response.ok || !result.success || !result.data?.url) {
+        console.error('ImgBB rejected an image upload:', result.error?.message || response.status)
+        return res.status(502).json({ error: 'The image host could not accept this upload.' })
+      }
+      return res.status(201).json({ url: result.data.url })
+    } catch (error) {
+      console.error('Image upload failed:', error)
+      return res.status(502).json({ error: 'The image host is unavailable.' })
+    }
+  },
+)
+
 app.use((error, _req, res, _next) => {
   if (error instanceof multer.MulterError) {
     return res.status(error.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({
