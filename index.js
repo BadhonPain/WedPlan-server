@@ -415,6 +415,40 @@ app.patch('/api/bookings/:id', authenticate, async (req, res, next) => {
   }
 })
 
+app.patch('/api/profile', authenticate, async (req, res, next) => {
+  try {
+    if (!['customer', 'vendor'].includes(req.user.role)) {
+      return res.status(403).json({ error: 'This profile cannot be edited.' })
+    }
+    const updates = {}
+    if (typeof req.body.name === 'string' && req.body.name.trim()) {
+      updates.name = req.body.name.trim().slice(0, 100)
+    }
+    if (typeof req.body.image === 'string') {
+      const image = req.body.image.trim()
+      if (image) {
+        try {
+          const parsed = new URL(image)
+          if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('Unsupported protocol')
+        } catch {
+          return res.status(400).json({ error: 'Profile images must use a valid HTTP or HTTPS URL.' })
+        }
+      }
+      updates.image = image.slice(0, 2048)
+    }
+    if (req.user.role === 'vendor' && typeof req.body.businessName === 'string') {
+      updates.businessName = req.body.businessName.trim().slice(0, 120)
+    }
+    if (!Object.keys(updates).length) {
+      return res.status(400).json({ error: 'Provide a name, profile image, or business name to update.' })
+    }
+    await db.collection('user').updateOne({ _id: mongoIdFilter(req.user._id) }, { $set: updates })
+    return res.json({ user: { ...req.user, ...updates } })
+  } catch (error) {
+    return next(error)
+  }
+})
+
 app.use((error, _req, res, _next) => {
   if (error instanceof multer.MulterError) {
     return res.status(error.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({
