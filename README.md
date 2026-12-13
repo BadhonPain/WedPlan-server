@@ -25,7 +25,7 @@ WedPlan API powers the separate [Next.js client](https://github.com/BadhonPain/W
 - **Live API health:** [wed-plan-server-three.vercel.app/health](https://wed-plan-server-three.vercel.app/health)
 - **Client repository:** [BadhonPain/WedPlan-client](https://github.com/BadhonPain/WedPlan-client)
 - **API repository:** [BadhonPain/WedPlan-server](https://github.com/BadhonPain/WedPlan-server)
-- **Design reference:** [wedplan.nazmussakib.dev](https://wedplan.nazmussakib.dev/)
+- **Design reference:** [Customer Specification plus AI suggestion plus Self-Thinking]
 
 ## Capabilities
 
