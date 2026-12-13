@@ -75,3 +75,14 @@ Set `STRIPE_PREMIUM_PRICE_ID` to the recurring test Price ID from Stripe (the va
 - Reference UI: [wedplan.nazmussakib.dev](https://wedplan.nazmussakib.dev/)
 
 Configure `NEXT_PUBLIC_API_URL`, `CLIENT_URL`, and `BETTER_AUTH_URL` for the deployed origins. Never commit `.env` files or credentials.
+
+## Vercel deployment
+
+Deploy the client and server as separate Vercel projects:
+
+1. Import `WedPlan-client` and set the framework preset to Next.js.
+2. In the client project, set `MONGODB_URI`, `MONGODB_DATABASE`, `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `BETTER_AUTH_JWT_AUDIENCE`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `NEXT_PUBLIC_API_URL`.
+3. Import `WedPlan-server` and use the repository root as the project root. The included `api/index.js` and `vercel.json` expose the Express app as a serverless function.
+4. In the server project, set `MONGODB_URI`, `MONGODB_DATABASE`, `CLIENT_URL`, `BETTER_AUTH_URL`, `BETTER_AUTH_JWT_AUDIENCE`, `IMGBB_API_KEY`, `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, and `STRIPE_PREMIUM_PRICE_ID`.
+5. Add the deployed server URL to MongoDB Atlas Network Access and configure the Stripe webhook endpoint as `https://your-api.vercel.app/api/stripe/webhook`.
+6. Redeploy both projects after changing environment variables, then verify `/health`, sign-in/JWT API requests, image upload, and a Stripe test checkout.

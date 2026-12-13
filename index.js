@@ -27,9 +27,10 @@ if (!mongoUri) {
 const mongoClient = new MongoClient(mongoUri)
 let db
 let jwks
+let databasePromise
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 5 * 1024 * 1024 },
+  limits: { fileSize: 4 * 1024 * 1024 },
 })
 
 app.use(
@@ -39,6 +40,15 @@ app.use(
     allowedHeaders: ['Authorization', 'Content-Type', 'Stripe-Signature'],
   }),
 )
+
+app.use(async (_req, _res, next) => {
+  try {
+    await initializeDatabase()
+    next()
+  } catch (error) {
+    next(error)
+  }
+})
 
 app.post(
   '/api/stripe/webhook',
@@ -652,7 +662,7 @@ app.post(
       return res.status(503).json({ error: 'Image uploads are not configured on the server.' })
     }
     if (!req.file || !req.file.mimetype.startsWith('image/')) {
-      return res.status(400).json({ error: 'Choose an image file under 5 MB.' })
+      return res.status(400).json({ error: 'Choose an image file under 4 MB.' })
     }
 
     try {
@@ -708,7 +718,7 @@ app.post('/api/subscriptions/checkout', authenticate, requireRole('vendor'), asy
 app.use((error, _req, res, _next) => {
   if (error instanceof multer.MulterError) {
     return res.status(error.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({
-      error: error.code === 'LIMIT_FILE_SIZE' ? 'Image files must be 5 MB or smaller.' : error.message,
+      error: error.code === 'LIMIT_FILE_SIZE' ? 'Image files must be 4 MB or smaller.' : error.message,
     })
   }
   console.error('Unhandled API error:', error)
@@ -954,20 +964,33 @@ function escapeRegex(value) {
 }
 
 async function startServer() {
-  await mongoClient.connect()
-  db = mongoClient.db(databaseName)
-  await Promise.all([
-    db.collection('services').createIndex({ status: 1, isActive: 1, category: 1, price: 1 }),
-    db.collection('bookings').createIndex({ serviceId: 1, customerId: 1, eventDate: 1, status: 1 }),
-    db.collection('transactions').createIndex({ stripeSessionId: 1 }, { unique: true, sparse: true }),
-  ])
+  await initializeDatabase()
   app.listen(port, () => {
     console.log(`WedPlan API running on port ${port}`)
   })
 }
 
-startServer().catch(async (error) => {
-  console.error('Failed to start WedPlan API:', error)
-  await mongoClient.close()
-  process.exitCode = 1
-})
+async function initializeDatabase() {
+  if (!databasePromise) {
+    databasePromise = mongoClient.connect().then(async () => {
+      db = mongoClient.db(databaseName)
+      await Promise.all([
+        db.collection('services').createIndex({ status: 1, isActive: 1, category: 1, price: 1 }),
+        db.collection('bookings').createIndex({ serviceId: 1, customerId: 1, eventDate: 1, status: 1 }),
+        db.collection('transactions').createIndex({ stripeSessionId: 1 }, { unique: true, sparse: true }),
+      ])
+      return db
+    })
+  }
+  return databasePromise
+}
+
+export default app
+
+if (!process.env.VERCEL) {
+  startServer().catch(async (error) => {
+    console.error('Failed to start WedPlan API:', error)
+    await mongoClient.close()
+    process.exitCode = 1
+  })
+}
